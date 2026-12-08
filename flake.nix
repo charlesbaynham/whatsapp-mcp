@@ -15,7 +15,7 @@
         pname = "whatsapp-bridge";
         version = "0.1.0";
         src = ./whatsapp-bridge;
-        vendorHash = "sha256-iSAY8dD4JpKmcOQSIA1ffvdGemHn9vIExH8Kz+7sHZ0=";
+        vendorHash = "sha256-kKzAGUnkgiPbxvHHQvSZcmzdOGYYJZ+2BBh1egVvF4s=";
         env.CGO_ENABLED = "1"; # go-sqlite3 is cgo.
       };
 
