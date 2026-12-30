@@ -48,6 +48,18 @@ class RequestShapeTests(unittest.TestCase):
             "query": "bob", "limit": "5", "page": "0", "include_last_message": "false",
             "sort_by": "last_active", "unread_only": "true"})
 
+    def test_upload_then_send_by_media_id(self):
+        client, rec = make_client(lambda r: httpx.Response(202 if r.url.path == "/api/send" else 201, json={"ok": True}))
+        client.create_upload("a.jpg", "image/jpeg", 60)
+        client.put_upload("tok", io.BytesIO(b"bytes"))
+        client.send_file("1", media_id="med-1", voice_note=True)
+        create, put, send = rec.requests
+        self.assertEqual(json.loads(create.content), {"filename": "a.jpg", "mime_type": "image/jpeg", "ttl_seconds": 60})
+        self.assertEqual((put.method, put.url.path, put.read()), ("PUT", "/api/uploads/tok", b"bytes"))
+        self.assertEqual(put.headers["content-length"], "5")
+        self.assertEqual(json.loads(send.content), {
+            "recipient": "1", "message": "", "media_id": "med-1", "voice_note": True, "block": False})
+
     def test_start_typing_body(self):
         client, rec = make_client(lambda r: httpx.Response(200, json={"success": True}))
         client.start_typing("c@s.whatsapp.net", 90)

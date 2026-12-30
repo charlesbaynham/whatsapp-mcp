@@ -174,11 +174,11 @@ in
       default = null;
       example = "https://whatsapp.example.org";
       description = ''
-        Base URL at which the MCP server's /media route is reachable by the
-        agents that call media_link, which hands out signed, short-lived links
-        under it. The route authenticates by its token alone, so the ingress
-        must pass /media/* through without the MCP auth layer. Null disables
-        media_link.
+        Base URL at which the MCP server's /media routes are reachable by the
+        agents that call media_link and media_upload_link, which hand out
+        short-lived download and upload links under it. The routes authenticate
+        by their token alone, so the ingress must pass /media/* through (GET
+        and PUT) without the MCP auth layer. Null disables both tools.
       '';
     };
 

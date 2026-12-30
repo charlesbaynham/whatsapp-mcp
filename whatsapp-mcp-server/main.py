@@ -9,14 +9,18 @@ import base64
 import binascii
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
 import secrets
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
-from starlette.requests import Request
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 from mcp.server.fastmcp import FastMCP
@@ -32,14 +36,18 @@ wa = WhatsAppClient(os.environ.get("WHATSAPP_BRIDGE_URL", "http://127.0.0.1:8080
 
 mcp = FastMCP("whatsapp", host=MCP_HOST, port=MCP_PORT)
 
-# media_link hands out URLs under this base, which must reach this server's
-# /media route from wherever the agent runs. Unset, the tool is disabled.
+# media_link and media_upload_link hand out URLs under this base, which must
+# reach this server's /media routes from wherever the agent runs. Unset, both
+# are disabled.
 MEDIA_PUBLIC_URL = os.environ.get("MEDIA_PUBLIC_URL", "").rstrip("/")
 # Signs media links. Without a configured secret a random one is drawn per
 # process, so outstanding links die with a restart; they are short-lived anyway.
 MEDIA_LINK_SECRET = os.environ.get("MEDIA_LINK_SECRET", "").encode() or secrets.token_bytes(32)
 MEDIA_LINK_DEFAULT_TTL = 900
 MEDIA_LINK_MAX_TTL = 86400
+UPLOAD_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+# Cap on a file passed inline as base64, which an LLM has to emit token by token.
+INLINE_MAX_BYTES = 1 << 20
 
 
 # Mean gap the bridge holds between first contacts, for the warning below. The
@@ -163,6 +171,31 @@ async def media(request: Request) -> Response:
     except BridgeError as e:
         return JSONResponse({"error": str(e)}, status_code=404 if e.status == 404 else 502)
     return Response(data, media_type=content_type, headers={"Cache-Control": "private, no-store"})
+
+
+@mcp.custom_route("/media/upload/{token}", methods=["PUT"])
+async def media_upload(request: Request) -> Response:
+    """Take the file for a media_upload_link URL. The token is the only auth."""
+    token = request.path_params["token"]
+    if not UPLOAD_TOKEN.fullmatch(token):
+        return JSONResponse({"error": "invalid or expired upload link"}, status_code=404)
+    try:
+        # Before reading the body: a stranger gets to send nothing.
+        max_bytes = (await run_in_threadpool(wa.check_upload, token))["max_bytes"]
+        too_large = JSONResponse({"error": f"upload is larger than the {max_bytes} byte limit"}, status_code=413)
+        if int(request.headers.get("content-length") or 0) > max_bytes:
+            return too_large
+        with tempfile.TemporaryFile() as spool:
+            async for chunk in request.stream():
+                if spool.tell() + len(chunk) > max_bytes:
+                    return too_large
+                spool.write(chunk)
+            spool.seek(0)
+            return JSONResponse(await run_in_threadpool(wa.put_upload, token, spool), status_code=201)
+    except ClientDisconnect:
+        return Response(status_code=400)
+    except BridgeError as e:
+        return JSONResponse({"error": str(e)}, status_code=e.status or 502)
 
 
 @mcp.tool()
@@ -775,10 +808,57 @@ def stop_typing(chat_jid: str) -> Dict[str, Any]:
     return _result(lambda: wa.stop_typing(chat_jid))
 
 
+def _send_media(recipient: str, media_path: Optional[str], media_id: Optional[str],
+                content_base64: Optional[str], filename: Optional[str], **options: Any) -> Dict[str, Any]:
+    """The common half of send_file and send_audio_message: pick the one source given and send it."""
+    if not recipient:
+        return {"success": False, "message": "recipient must be provided"}
+    if sum(map(bool, (media_path, media_id, content_base64))) != 1:
+        return {"success": False, "message": "Give exactly one of media_path, media_id or content_base64"}
+    source: Dict[str, Any]
+    if media_id:
+        source = {"media_id": media_id}
+    elif media_path:
+        source = {"path": media_path}
+    else:
+        if not filename:
+            return {"success": False, "message": "content_base64 needs a filename, with its extension"}
+        try:
+            data = _decode_inline(content_base64 or "")
+        except ValueError as e:
+            return {"success": False, "message": str(e)}
+        source = {"data": io.BytesIO(data), "filename": filename}
+    return _note_new_contact(_result(lambda: wa.send_file(recipient, **source, **options)))
+
+
+def _decode_inline(text: str) -> bytes:
+    text = "".join(text.split())
+    if len(text) > (INLINE_MAX_BYTES + 2) // 3 * 4:
+        raise ValueError(f"content_base64 is over the {INLINE_MAX_BYTES} byte limit; use media_upload_link instead")
+    try:
+        data = base64.b64decode(text, validate=True)
+    except binascii.Error as e:
+        raise ValueError(f"content_base64 is not valid base64: {e}") from e
+    if not data or len(data) > INLINE_MAX_BYTES:
+        raise ValueError(f"content_base64 must decode to between 1 and {INLINE_MAX_BYTES} bytes")
+    return data
+
+
 @mcp.tool()
-def send_file(recipient: str, media_path: str, block: bool = False) -> Dict[str, Any]:
+def send_file(
+    recipient: str,
+    media_path: Optional[str] = None,
+    block: bool = False,
+    media_id: Optional[str] = None,
+    content_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
 
+    Give exactly one of media_path, media_id or content_base64. If the file is
+    where you run rather than on the WhatsApp server, call media_upload_link,
+    upload the file with curl, and pass the media_id.
+
     Sending is rate limited and asynchronous: this returns as soon as the bridge
     has queued the message, with `queued: true` and an `id` you can pass to
     get_send_status. The message goes out a short, randomised delay later — that
@@ -790,28 +870,43 @@ def send_file(recipient: str, media_path: str, block: bool = False) -> Dict[str,
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document). Either a
-                 file this server can read (it is uploaded to the bridge) or a path inside the
-                 bridge's store directory, e.g. one returned by download_media.
+        media_path: A file already on the server's side: a path this server can read, or one inside
+                 the bridge's store directory, e.g. returned by this same bridge's download_media.
+                 A file of your own (a sandbox path, an attachment) is NOT visible there: use media_id.
         block: Wait for the message to actually leave and return the send's own
                  outcome instead of queueing (default False). The wait is the rate
                  limit's and can run to minutes, so only pass True when the
                  outcome must be known before doing anything else. Refused
                  outright for a first contact (the wait would be hours):
                  resubmit without block and poll get_send_status instead.
+        media_id: A file uploaded with media_upload_link, usable once. If the send is refused
+                 (e.g. the queue is full) it stays usable until it expires.
+        content_base64: The file itself, base64-encoded, at most 1 MiB decoded; needs filename.
+                 Only for an agent that cannot make HTTP requests: it costs a token
+                 or so for every couple of bytes.
+        filename: The name for content_base64. Its extension decides how the file is sent.
 
     Returns:
         A dictionary containing success status, a status message, and the
         submission id
     """
-    if not recipient or not media_path:
-        return {"success": False, "message": "recipient and media_path must be provided"}
-    return _note_new_contact(_result(lambda: wa.send_file(recipient, path=media_path, block=block)))
+    return _send_media(recipient, media_path, media_id, content_base64, filename, block=block)
 
 
 @mcp.tool()
-def send_audio_message(recipient: str, media_path: str, block: bool = False) -> Dict[str, Any]:
+def send_audio_message(
+    recipient: str,
+    media_path: Optional[str] = None,
+    block: bool = False,
+    media_id: Optional[str] = None,
+    content_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp voice message to the specified recipient. For group messages use the JID. The bridge converts it to Opus .ogg with ffmpeg if needed; if that fails, use send_file instead.
+
+    Give exactly one of media_path, media_id or content_base64. If the file is
+    where you run rather than on the WhatsApp server, call media_upload_link,
+    upload the file with curl, and pass the media_id.
 
     Sending is rate limited and asynchronous: this returns as soon as the bridge
     has queued the message, with `queued: true` and an `id` you can pass to
@@ -824,22 +919,27 @@ def send_audio_message(recipient: str, media_path: str, block: bool = False) -> 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send. Either a file this server can read
-                 (it is uploaded to the bridge) or a path inside the bridge's store directory.
+        media_path: A file already on the server's side: a path this server can read, or one inside
+                 the bridge's store directory, e.g. returned by this same bridge's download_media.
+                 A file of your own (a sandbox path, an attachment) is NOT visible there: use media_id.
         block: Wait for the message to actually leave and return the send's own
                  outcome instead of queueing (default False). The wait is the rate
                  limit's and can run to minutes, so only pass True when the
                  outcome must be known before doing anything else. Refused
                  outright for a first contact (the wait would be hours):
                  resubmit without block and poll get_send_status instead.
+        media_id: A file uploaded with media_upload_link, usable once. If the send is refused
+                 (e.g. the queue is full) it stays usable until it expires.
+        content_base64: The file itself, base64-encoded, at most 1 MiB decoded; needs filename.
+                 Only for an agent that cannot make HTTP requests: it costs a token
+                 or so for every couple of bytes.
+        filename: The name for content_base64. Its extension decides how the file is sent.
 
     Returns:
         A dictionary containing success status, a status message, and the
         submission id
     """
-    if not recipient or not media_path:
-        return {"success": False, "message": "recipient and media_path must be provided"}
-    return _note_new_contact(_result(lambda: wa.send_file(recipient, path=media_path, voice_note=True, block=block)))
+    return _send_media(recipient, media_path, media_id, content_base64, filename, block=block, voice_note=True)
 
 
 @mcp.tool()
@@ -877,9 +977,7 @@ def media_link(message_id: str, chat_jid: str, ttl_seconds: int = MEDIA_LINK_DEF
 
     Args:
         message_id: The ID of the message containing the media
-        chat_jid: The JID of the chat containing the message, exactly as
-            list_messages reports it (a device-suffixed JID such as
-            `447700900000:24@s.whatsapp.net` must be passed as is)
+        chat_jid: The JID of the chat containing the message, as list_messages reports it
         ttl_seconds: How long the link stays valid (default 15 min, max 24 h)
 
     Returns:
@@ -901,6 +999,46 @@ def media_link(message_id: str, chat_jid: str, ttl_seconds: int = MEDIA_LINK_DEF
         "url": f"{MEDIA_PUBLIC_URL}/media/{make_media_token(chat_jid, message_id, expires_at)}",
         "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
         "filename": out.get("filename"),
+    }
+
+
+@mcp.tool()
+def media_upload_link(filename: str, mime_type: str, ttl_seconds: int = MEDIA_LINK_DEFAULT_TTL) -> Dict[str, Any]:
+    """Get a one-time URL to upload a file from where you run, so it can be sent on WhatsApp.
+
+    1. Call this with the file's name and type.
+    2. Upload the file: `curl -fsS -T photo.jpg "$upload_url"`.
+    3. Call send_file or send_audio_message, on this same WhatsApp account,
+       with `media_id`.
+
+    The URL takes one successful upload; a failed one can be retried. The file
+    must also be sent before `expires_at`, or it is deleted. The URL carries
+    its own secret token, so don't pass it on. If the host is unreachable from
+    where you run, its domain is probably missing from your environment's
+    network allowlist; for a small file, content_base64 avoids the upload.
+
+    Args:
+        filename: The file's name with its extension, which must match mime_type.
+            A document is shown to the recipient under this name
+        mime_type: e.g. image/jpeg, video/mp4, audio/ogg, application/pdf. Images,
+            audio, video, PDF, Office documents, zip and plain text are accepted
+        ttl_seconds: How long the link and the upload last (default 15 min, max 1 h)
+
+    Returns:
+        success, upload_url, media_id, expires_at (ISO-8601 UTC) and max_bytes
+    """
+    if not MEDIA_PUBLIC_URL:
+        return {"success": False, "message": "media uploads are not configured on this server (MEDIA_PUBLIC_URL unset)"}
+    try:
+        slot = wa.create_upload(filename, mime_type, max(1, int(ttl_seconds)))
+    except BridgeError as e:
+        return {"success": False, "message": str(e)}
+    return {
+        "success": True,
+        "upload_url": f"{MEDIA_PUBLIC_URL}/media/upload/{slot['upload_token']}",
+        "media_id": slot["media_id"],
+        "expires_at": slot["expires_at"],
+        "max_bytes": slot["max_bytes"],
     }
 
 

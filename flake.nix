@@ -45,9 +45,11 @@
       };
 
       templates = {
-        whatsapp = mkWhatsapp "whatsapp" { };
-        # media_link URLs need homelab-infra to route /media/ past mcp-auth
-        # (unauthenticated_paths); only this instance has that route.
+        # Media links and uploads need homelab-infra to route /media/ past
+        # mcp-auth (unauthenticated_paths) for each of these hosts.
+        whatsapp = mkWhatsapp "whatsapp" {
+          mediaPublicUrl = "https://whatsapp.houseabsolute.co.uk";
+        };
         "charlesbot-whatsapp" = mkWhatsapp "charlesbot-whatsapp" {
           mediaPublicUrl = "https://charlesbot-whatsapp.houseabsolute.co.uk";
         };

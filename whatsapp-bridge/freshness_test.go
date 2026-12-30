@@ -108,7 +108,7 @@ func TestStaleSendRefusedAtSubmission(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("POST", "/api/send", strings.NewReader(`{"recipient":"`+freshChat+`","message":"hi","latest_message_id":"A"}`))
-	sendHandler(q, t.TempDir(), alwaysReady, false)(w, r)
+	sendHandler(q, t.TempDir(), nil, alwaysReady, false)(w, r)
 	if w.Code != 409 {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}

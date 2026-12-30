@@ -19,21 +19,23 @@ type altJIDResolver interface {
 // resolveAlt returns the phone-number counterpart of a LID JID, preferring
 // stanzaAlt (whatsmeow's parse of the current message's own addressing
 // attributes) and falling back to the resolver's cached mapping. Anything
-// that isn't a LID, or that neither source can resolve, is returned as-is.
+// that isn't a LID, or that neither source can resolve, keeps its own form.
+// The result never carries a device: stanza alts name the device a message
+// came from, and keeping it would give a contact one chat per device.
 func resolveAlt(ctx context.Context, resolver altJIDResolver, jid, stanzaAlt types.JID) types.JID {
 	if jid.Server != types.HiddenUserServer {
-		return jid
+		return jid.ToNonAD()
 	}
 	if !stanzaAlt.IsEmpty() {
-		return stanzaAlt
+		return stanzaAlt.ToNonAD()
 	}
 	if resolver == nil {
-		return jid
+		return jid.ToNonAD()
 	}
 	if alt, err := resolver.GetAltJID(ctx, jid); err == nil && !alt.IsEmpty() {
-		return alt
+		return alt.ToNonAD()
 	}
-	return jid
+	return jid.ToNonAD()
 }
 
 // canonicalChatJID returns the JID that should identify a chat in the

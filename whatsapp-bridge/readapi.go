@@ -149,7 +149,7 @@ func registerReadRoutes(mux *http.ServeMux, store *MessageStore) {
 			writeError(w, http.StatusBadRequest, "%v", err)
 			return
 		}
-		chat, found, err := store.GetChat(r.PathValue("jid"), include)
+		chat, found, err := store.GetChat(bareJID(r.PathValue("jid")), include)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to look up chat: %v", err)
 			return
@@ -187,7 +187,7 @@ func registerReadRoutes(mux *http.ServeMux, store *MessageStore) {
 			writeError(w, http.StatusBadRequest, "%v", err)
 			return
 		}
-		chats, err := store.GetContactChats(r.PathValue("jid"), limit, page)
+		chats, err := store.GetContactChats(bareJID(r.PathValue("jid")), limit, page)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to list contact chats: %v", err)
 			return
@@ -199,7 +199,7 @@ func registerReadRoutes(mux *http.ServeMux, store *MessageStore) {
 		if !getOnly(w, r) {
 			return
 		}
-		msg, found, err := store.GetLastInteraction(r.PathValue("jid"))
+		msg, found, err := store.GetLastInteraction(bareJID(r.PathValue("jid")))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to look up last interaction: %v", err)
 			return
@@ -219,7 +219,7 @@ func registerReadRoutes(mux *http.ServeMux, store *MessageStore) {
 		var err error
 		q := r.URL.Query()
 		p.Sender = q.Get("sender")
-		p.ChatJID = q.Get("chat_jid")
+		p.ChatJID = bareJID(q.Get("chat_jid"))
 		p.Query = q.Get("query")
 		if p.After, err = queryTime(r, "after"); err != nil {
 			writeError(w, http.StatusBadRequest, "%v", err)
@@ -271,7 +271,7 @@ func registerReadRoutes(mux *http.ServeMux, store *MessageStore) {
 			writeError(w, http.StatusBadRequest, "%v", err)
 			return
 		}
-		ctx, found, err := store.GetMessageContext(r.PathValue("id"), r.URL.Query().Get("chat_jid"), before, after)
+		ctx, found, err := store.GetMessageContext(r.PathValue("id"), bareJID(r.URL.Query().Get("chat_jid")), before, after)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to look up message: %v", err)
 			return
