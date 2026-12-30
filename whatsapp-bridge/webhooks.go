@@ -930,7 +930,7 @@ func registerWebhookRoutes(mux *http.ServeMux, messageStore *MessageStore, dispa
 			}
 
 			sub, err := messageStore.AddWebhookSubscription(WebhookSubscription{
-				ChatJID:         req.ChatJID,
+				ChatJID:         bareJID(req.ChatJID),
 				URL:             req.URL,
 				BearerToken:     req.BearerToken,
 				Kind:            req.Kind,

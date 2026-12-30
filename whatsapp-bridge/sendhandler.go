@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -56,7 +57,7 @@ func blockedFirstContactMessage(recipient string, wait time.Duration) string {
 // sendHandler accepts a message and hands it to the queue. ready reports
 // whether WhatsApp is connected, injected so the handler is testable without a
 // live client.
-func sendHandler(queue *sendQueue, storeDir string, ready func(http.ResponseWriter) bool, logBodies bool) http.HandlerFunc {
+func sendHandler(queue *sendQueue, storeDir string, uploads *uploadStore, ready func(http.ResponseWriter) bool, logBodies bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -80,12 +81,16 @@ func sendHandler(queue *sendQueue, storeDir string, ready func(http.ResponseWrit
 			http.Error(w, "Recipient is required", http.StatusBadRequest)
 			return
 		}
-		if req.Message == "" && req.MediaPath == "" && req.Poll == nil {
+		if req.MediaID != "" && req.MediaPath != "" {
+			http.Error(w, "Give media_path or media_id, not both", http.StatusBadRequest)
+			return
+		}
+		if req.Message == "" && req.MediaPath == "" && req.MediaID == "" && req.Poll == nil {
 			http.Error(w, "Message, media path or poll is required", http.StatusBadRequest)
 			return
 		}
 		if req.Poll != nil {
-			if req.MediaPath != "" {
+			if req.MediaPath != "" || req.MediaID != "" {
 				http.Error(w, "A poll cannot carry media", http.StatusBadRequest)
 				return
 			}
@@ -95,6 +100,27 @@ func sendHandler(queue *sendQueue, storeDir string, ready func(http.ResponseWrit
 				return
 			}
 			req.poll = &spec
+		}
+
+		jobCleanup, onQueued := cleanup, func() {}
+		if req.MediaID != "" {
+			slot, err := uploads.claim(req.MediaID)
+			if err != nil {
+				http.Error(w, err.Error(), uploadStatus(err))
+				return
+			}
+			req.MediaPath, req.uploadName = slot.path, slot.name
+			cleanup = func() { uploads.release(slot.mediaID) }
+			jobCleanup = func() { os.Remove(slot.path) }
+			onQueued = func() { uploads.consume(slot.mediaID) }
+		} else if req.MediaPath != "" {
+			// Checked again at send time; here so a queued send cannot
+			// report success for a file that was never there.
+			if err := checkSendablePath(storeDir, req.MediaPath); err != nil {
+				http.Error(w, fmt.Sprintf("Rejected media_path: %v. The path must be readable on the bridge's own host; "+
+					"to send a file from anywhere else, upload it first and pass its media_id", err), http.StatusBadRequest)
+				return
+			}
 		}
 
 		switch {
@@ -131,7 +157,7 @@ func sendHandler(queue *sendQueue, storeDir string, ready func(http.ResponseWrit
 			return
 		}
 
-		job, pos, dup, queued := queue.submitOnce(req, cleanup)
+		job, pos, dup, queued := queue.submitOnce(req, jobCleanup)
 		if dup != nil {
 			fmt.Printf("Not re-sending: idempotency key already used by %s (%s)\n", dup.ID, dup.State)
 			w.Header().Set("Content-Type", "application/json")
@@ -155,6 +181,7 @@ func sendHandler(queue *sendQueue, storeDir string, ready func(http.ResponseWrit
 			return
 		}
 		cleanup = func() {} // the job owns the upload now and cleans up after sending
+		onQueued()
 
 		w.Header().Set("Content-Type", "application/json")
 		if !req.Block {

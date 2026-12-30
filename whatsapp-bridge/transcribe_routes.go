@@ -15,7 +15,7 @@ func registerTranscribeRoutes(mux *http.ServeMux, store *MessageStore, transcrib
 			writeError(w, http.StatusServiceUnavailable, "transcription is disabled (WHATSAPP_TRANSCRIBE is not 1)")
 			return
 		}
-		chatJID, id := r.PathValue("chat_jid"), r.PathValue("id")
+		chatJID, id := bareJID(r.PathValue("chat_jid")), r.PathValue("id")
 		ev, found, err := store.messageEvent(chatJID, id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to look up message: %v", err)

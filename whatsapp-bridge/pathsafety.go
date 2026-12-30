@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -14,6 +15,23 @@ func sanitizeMediaFilename(filename string) (string, error) {
 		return "", fmt.Errorf("invalid filename %q", filename)
 	}
 	return base, nil
+}
+
+// checkSendablePath reports why a caller-supplied media_path could not be
+// sent, or nil: it must be an existing regular file inside the store.
+func checkSendablePath(storeDir, target string) error {
+	resolved, err := containExistingPath(storeDir, target)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", target)
+	}
+	return nil
 }
 
 // containPath asserts that target lies inside baseDir, purely lexically (no

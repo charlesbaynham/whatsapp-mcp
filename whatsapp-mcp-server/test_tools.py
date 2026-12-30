@@ -235,6 +235,95 @@ class MediaLinkTests(unittest.TestCase):
             self.assertFalse(main.media_link("m", "c")["success"])
 
 
+class MediaUploadTests(unittest.TestCase):
+    """media_upload_link issues a URL; PUT /media/upload/<token> fills it."""
+
+    TOKEN = "t" * 32
+
+    def setUp(self):
+        patcher = mock.patch.object(main, "MEDIA_PUBLIC_URL", "https://wa.example")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.http = TestClient(main.mcp.streamable_http_app())
+
+    def _put(self, body, token=TOKEN, max_bytes=100, put_error=None):
+        received = []
+
+        def put_upload(tok, data):
+            received.append((tok, data.read()))
+            if put_error:
+                raise put_error
+            return {"success": True, "media_id": "med-1"}
+
+        with mock.patch.object(main.wa, "check_upload", return_value={"max_bytes": max_bytes}), \
+             mock.patch.object(main.wa, "put_upload", side_effect=put_upload):
+            return self.http.put(f"/media/upload/{token}", content=body), received
+
+    def test_link_then_put(self):
+        slot = {"media_id": "med-1", "upload_token": self.TOKEN, "expires_at": "2026-12-29T10:15:00Z", "max_bytes": 100}
+        with mock.patch.object(main.wa, "create_upload", return_value=slot) as cu:
+            out = main.media_upload_link("photo.jpg", "image/jpeg")
+        cu.assert_called_once_with("photo.jpg", "image/jpeg", 900)
+        self.assertEqual(out["upload_url"], f"https://wa.example/media/upload/{self.TOKEN}")
+        self.assertEqual((out["media_id"], out["expires_at"]), ("med-1", "2026-12-29T10:15:00Z"))
+        self.assertNotIn("upload_token", out)
+        resp, received = self._put(b"\xff\xd8jpeg")
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(received, [(self.TOKEN, b"\xff\xd8jpeg")])
+
+    def test_bad_token_never_reaches_put(self):
+        with mock.patch.object(main.wa, "check_upload", side_effect=BridgeError("invalid or expired", status=404)), \
+             mock.patch.object(main.wa, "put_upload") as pu:
+            self.assertEqual(self.http.put(f"/media/upload/{self.TOKEN}", content=b"x").status_code, 404)
+        pu.assert_not_called()
+        with mock.patch.object(main.wa, "check_upload") as cu:
+            for bad in ("short", "..%2F..%2Fstatus%2Faaaaaaaaaaaa", "a" * 20 + "?x".replace("?", "%3F")):
+                self.assertEqual(self.http.put(f"/media/upload/{bad}", content=b"x").status_code, 404, bad)
+        cu.assert_not_called()
+
+    def test_size_limit_with_and_without_a_length(self):
+        for body in (b"x" * 101, iter([b"x" * 60, b"x" * 60])):
+            resp, received = self._put(body)
+            self.assertEqual(resp.status_code, 413)
+            self.assertEqual(received, [])
+
+    def test_bridge_refusal_keeps_its_status(self):
+        resp, _ = self._put(b"<html>", put_error=BridgeError("looks like text/html", status=415))
+        self.assertEqual(resp.status_code, 415)
+        self.assertIn("text/html", resp.json()["error"])
+
+    def test_disabled_without_public_url(self):
+        with mock.patch.object(main, "MEDIA_PUBLIC_URL", ""), mock.patch.object(main.wa, "create_upload") as cu:
+            self.assertFalse(main.media_upload_link("a.jpg", "image/jpeg")["success"])
+        cu.assert_not_called()
+
+
+class MediaSourceTests(unittest.TestCase):
+    """send_file and send_audio_message take a path, a media_id or base64."""
+
+    def test_media_id(self):
+        with mock.patch.object(main.wa, "send_file", return_value={"success": True}) as sf:
+            main.send_file("1", media_id="med-1")
+            main.send_audio_message("1", media_id="med-2", block=True)
+        self.assertEqual(sf.call_args_list, [mock.call("1", media_id="med-1", block=False),
+                                             mock.call("1", media_id="med-2", block=True, voice_note=True)])
+
+    def test_base64(self):
+        with mock.patch.object(main.wa, "send_file", return_value={"success": True}) as sf:
+            main.send_file("1", content_base64="aGVs\nbG8=", filename="a.txt")
+        self.assertEqual(sf.call_args.kwargs["data"].read(), b"hello")
+        self.assertEqual(sf.call_args.kwargs["filename"], "a.txt")
+
+    def test_bad_sources_are_refused(self):
+        over = main.base64.b64encode(b"x" * (main.INLINE_MAX_BYTES + 1)).decode()
+        with mock.patch.object(main.wa, "send_file") as sf:
+            for kwargs in ({}, {"media_path": "/x", "media_id": "med-1"}, {"content_base64": "aGk="},
+                           {"content_base64": "not base64!", "filename": "a"}, {"content_base64": over, "filename": "a"}):
+                self.assertFalse(main.send_file("1", **kwargs)["success"], list(kwargs))
+            self.assertFalse(main.send_file("", media_id="med-1")["success"])
+        sf.assert_not_called()
+
+
 class BatchSendTests(unittest.TestCase):
     """send_messages queues each message through the ordinary send path."""
 

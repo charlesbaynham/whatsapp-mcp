@@ -298,7 +298,8 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_poll**: Send a WhatsApp poll (question, 2–12 options, single or multiple choice) through the same queue
 - **get_poll_results**: Read a poll's current outcome: per-option tallies with voter names, and each voter's selection
 - **list_polls**: List polls, newest first, each with its current tally
-- **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
+- **media_upload_link**: Get a one-time URL to upload a file to, so an agent on another machine can send it by `media_id`
+- **send_file**: Send a file (image, video, raw audio, document) to a specified recipient, from a `media_path` on the server, a `media_id` from `media_upload_link`, or inline `content_base64`
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message into the bridge's store and get its path (on the bridge host)
 - **media_link**: Get a short-lived signed URL for a message's media, so an agent on another machine can download the file and decide whether to open it
@@ -438,11 +439,21 @@ You can send various media types to your WhatsApp contacts:
   - With FFmpeg installed, the system will automatically convert other audio formats (MP3, WAV, etc.) to the required format.
   - Without FFmpeg, you can still send raw audio files using the `send_file` tool, but they won't appear as playable voice messages.
 
+An agent that runs elsewhere (a cloud session, say) shares no filesystem with the server, so it can't use `media_path`. It uploads the file first:
+
+1. `media_upload_link(filename, mime_type)` returns `{upload_url, media_id, expires_at, max_bytes}`;
+2. `curl -fsS -T photo.jpg "$upload_url"`;
+3. `send_file(recipient, media_id=...)`, or `send_audio_message`.
+
+The URL is `<MEDIA_PUBLIC_URL>/media/upload/<token>`, with the token as its only credential: random, good for one successful upload to this one bridge, and valid for 15 minutes by default (1 h at most). Uploads are capped at 100 MB, must be an accepted type (images, audio, video, PDF, Office, zip, plain text) whose content matches it, and are deleted if not sent by `expires_at`. Outstanding uploads don't survive a bridge restart; a send already queued does. For an agent with no HTTP access at all, `content_base64` with `filename` takes a file of up to 1 MiB inline.
+
+A `media_path` the bridge can't send is refused when the send is submitted, not when it reaches the front of the queue.
+
 #### Media Downloading
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
 
-An agent that runs elsewhere (a cloud session, say) can't open that path. `media_link` instead returns a URL of the form `<MEDIA_PUBLIC_URL>/media/<token>`, valid for 15 minutes by default (24 h at most), which serves the file over HTTP. The token is an HMAC over the chat, message and expiry, so it is the only credential the route checks: set `MEDIA_PUBLIC_URL` to a base URL the agent can reach, and have the ingress pass `/media/*` through without the MCP auth layer. `MEDIA_LINK_SECRET` fixes the signing key; without it a random key is drawn at startup, so a restart invalidates outstanding links.
+An agent that runs elsewhere (a cloud session, say) can't open that path. `media_link` instead returns a URL of the form `<MEDIA_PUBLIC_URL>/media/<token>`, valid for 15 minutes by default (24 h at most), which serves the file over HTTP. The token is an HMAC over the chat, message and expiry, so it is the only credential the route checks: set `MEDIA_PUBLIC_URL` to a base URL the agent can reach, and have the ingress pass `/media/*` (which covers uploads too) through without the MCP auth layer. `MEDIA_LINK_SECRET` fixes the signing key; without it a random key is drawn at startup, so a restart invalidates outstanding links.
 
 ## Technical Details
 

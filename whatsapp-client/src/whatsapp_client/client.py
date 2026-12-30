@@ -325,6 +325,7 @@ class WhatsAppClient:
         *,
         path: Optional[str] = None,
         data: Optional[BinaryIO] = None,
+        media_id: Optional[str] = None,
         filename: Optional[str] = None,
         caption: str = "",
         voice_note: bool = False,
@@ -335,10 +336,11 @@ class WhatsAppClient:
         ``data`` (a file-like object) or a locally readable ``path`` is
         uploaded to the bridge. A ``path`` this process cannot read is passed
         through as a store-relative path for the bridge to resolve itself
-        (it must lie inside the bridge's store directory).
+        (it must lie inside the bridge's store directory). ``media_id`` names
+        a file already uploaded through create_upload / put_upload.
         """
-        if data is None and path is None:
-            raise ValueError("send_file needs path or data")
+        if data is None and path is None and media_id is None:
+            raise ValueError("send_file needs path, data or media_id")
         fields = {
             "recipient": recipient,
             "message": caption,
@@ -346,6 +348,10 @@ class WhatsAppClient:
             "block": "true" if block else "false",
         }
         timeout = self._send_timeout(block)
+        if media_id is not None:
+            return self._json("POST", "/send", timeout=timeout, ok=SEND_OK, json={
+                "recipient": recipient, "message": caption, "media_id": media_id,
+                "voice_note": voice_note, "block": block})
         if data is not None:
             files = {"file": (filename or "upload", data)}
             return self._json("POST", "/send", data=fields, files=files, timeout=timeout, ok=SEND_OK)
@@ -359,6 +365,23 @@ class WhatsAppClient:
             "voice_note": voice_note, "block": block})
 
     # --- media ---
+
+    def create_upload(self, filename: str, mime_type: str, ttl_seconds: int = 0) -> Dict[str, Any]:
+        """Reserve a slot for a file: `{media_id, upload_token, expires_at, max_bytes}`.
+
+        Fill it with put_upload, then send it with ``send_file(media_id=...)``
+        before it expires.
+        """
+        return self._json("POST", "/uploads", ok=(201,), json={
+            "filename": filename, "mime_type": mime_type, "ttl_seconds": ttl_seconds})
+
+    def check_upload(self, upload_token: str) -> Dict[str, Any]:
+        """`{max_bytes}` if the token can still take a file; BridgeError otherwise."""
+        return self._json("GET", f"/uploads/{upload_token}")
+
+    def put_upload(self, upload_token: str, data: BinaryIO) -> Dict[str, Any]:
+        """Fill a slot. A successful upload uses the token up; a failed one can be retried."""
+        return self._json("PUT", f"/uploads/{upload_token}", ok=(201,), content=data, timeout=MEDIA_TIMEOUT)
 
     def download_media(self, message_id: str, chat_jid: str) -> Dict[str, Any]:
         """Ask the bridge to download media into its store; returns {success, message, filename, path}."""

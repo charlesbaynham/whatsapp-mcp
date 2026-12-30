@@ -249,7 +249,7 @@ type eventFilter struct {
 }
 
 func (f eventFilter) allows(ev Event) bool {
-	if f.chatJID != "" && ev.ChatJID != "" && ev.ChatJID != f.chatJID {
+	if f.chatJID != "" && ev.ChatJID != "" && bareJID(ev.ChatJID) != f.chatJID {
 		return false
 	}
 	if len(f.types) > 0 && !f.types[ev.Type] {
@@ -262,7 +262,7 @@ func (f eventFilter) allows(ev Event) bool {
 }
 
 func parseEventFilter(r *http.Request) (eventFilter, error) {
-	f := eventFilter{chatJID: r.URL.Query().Get("chat_jid")}
+	f := eventFilter{chatJID: bareJID(r.URL.Query().Get("chat_jid"))}
 	if ts := r.URL.Query().Get("types"); ts != "" {
 		f.types = map[string]bool{}
 		for _, t := range strings.Split(ts, ",") {

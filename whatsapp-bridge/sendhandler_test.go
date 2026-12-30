@@ -25,7 +25,7 @@ func serveSend(t *testing.T, store string, r *http.Request, send func(context.Co
 	go q.run(ctx)
 
 	w := httptest.NewRecorder()
-	sendHandler(q, store, alwaysReady, false)(w, r)
+	sendHandler(q, store, nil, alwaysReady, false)(w, r)
 	return w, q
 }
 
@@ -142,7 +142,7 @@ func TestAsyncResponseCarriesAnIDAndQueuePosition(t *testing.T) {
 		r := httptest.NewRequest("POST", "/api/send", strings.NewReader(`{"recipient":"447700900000","message":"hi"}`))
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
-		sendHandler(q, store, alwaysReady, false)(w, r)
+		sendHandler(q, store, nil, alwaysReady, false)(w, r)
 
 		if w.Code != http.StatusAccepted {
 			t.Fatalf("submission %d: status %d, want 202", i, w.Code)
@@ -201,7 +201,7 @@ func TestFullQueueRefusesAndRemovesTheUpload(t *testing.T) {
 	accepted, refused := 0, 0
 	for i := 0; i < 6; i++ {
 		w := httptest.NewRecorder()
-		sendHandler(q, store, alwaysReady, false)(w, multipartSend(t, map[string]string{"recipient": "447700900000"}, "JPEGDATA"))
+		sendHandler(q, store, nil, alwaysReady, false)(w, multipartSend(t, map[string]string{"recipient": "447700900000"}, "JPEGDATA"))
 		if w.Code == http.StatusServiceUnavailable {
 			refused++
 			break
@@ -239,7 +239,7 @@ func TestFirstContactSendIsCalledOutInTheResponse(t *testing.T) {
 		r := httptest.NewRequest("POST", "/api/send", body)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
-		sendHandler(q, t.TempDir(), alwaysReady, false)(w, r)
+		sendHandler(q, t.TempDir(), nil, alwaysReady, false)(w, r)
 		if w.Code != http.StatusAccepted {
 			t.Fatalf("status %d: %s", w.Code, w.Body.String())
 		}
@@ -270,7 +270,7 @@ func TestBlockingSendToAFirstContactIsRefused(t *testing.T) {
 		r := httptest.NewRequest("POST", "/api/send", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
-		sendHandler(q, t.TempDir(), alwaysReady, false)(w, r)
+		sendHandler(q, t.TempDir(), nil, alwaysReady, false)(w, r)
 		var res SendMessageResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
 			t.Fatalf("%d %s: %v", w.Code, w.Body.String(), err)

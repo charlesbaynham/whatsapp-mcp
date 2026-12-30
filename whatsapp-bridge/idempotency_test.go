@@ -163,7 +163,7 @@ func TestSendHandlerReportsDuplicate(t *testing.T) {
 	post := func() SendMessageResponse {
 		r := httptest.NewRequest("POST", "/api/send", strings.NewReader(`{"recipient":"447700900000","message":"hi","idempotency_key":"reply-1"}`))
 		w := httptest.NewRecorder()
-		sendHandler(q, t.TempDir(), alwaysReady, false)(w, r)
+		sendHandler(q, t.TempDir(), nil, alwaysReady, false)(w, r)
 		if w.Code != http.StatusAccepted && w.Code != http.StatusOK {
 			t.Fatalf("status %d: %s", w.Code, w.Body.String())
 		}

@@ -534,7 +534,7 @@ func registerPollRoutes(mux *http.ServeMux, store *MessageStore) {
 			writeError(w, http.StatusBadRequest, "%v", err)
 			return
 		}
-		polls, err := store.ListPolls(r.URL.Query().Get("chat_jid"), limit, page)
+		polls, err := store.ListPolls(bareJID(r.URL.Query().Get("chat_jid")), limit, page)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to list polls: %v", err)
 			return
@@ -546,7 +546,7 @@ func registerPollRoutes(mux *http.ServeMux, store *MessageStore) {
 		if !getOnly(w, r) {
 			return
 		}
-		res, found, err := store.GetPollResults(r.PathValue("chat_jid"), r.PathValue("message_id"))
+		res, found, err := store.GetPollResults(bareJID(r.PathValue("chat_jid")), r.PathValue("message_id"))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to look up poll: %v", err)
 			return

@@ -168,6 +168,15 @@ func NewMessageStore(storeDir string) (*MessageStore, error) {
 		}
 	}
 
+	if err := mergeDeviceChats(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := mergeDeviceMediaDirs(storeDir); err != nil {
+		// Not fatal: the files are still there, and the next start tries again.
+		fmt.Printf("Failed to merge device-suffixed media directories: %v\n", err)
+	}
+
 	return &MessageStore{db: db, StoreDir: storeDir}, nil
 }
 
@@ -378,6 +387,9 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// MediaID names a file uploaded beforehand through /api/uploads, as an
+	// alternative to MediaPath.
+	MediaID string `json:"media_id,omitempty"`
 	// VoiceNote sends the media as a playable WhatsApp voice message,
 	// transcoding it to Ogg Opus with ffmpeg first if it isn't one already.
 	VoiceNote bool `json:"voice_note,omitempty"`
@@ -413,7 +425,8 @@ type SendMessageRequest struct {
 // the JID to send to.
 func parseRecipient(recipient string) (types.JID, error) {
 	if strings.Contains(recipient, "@") {
-		return types.ParseJID(recipient)
+		jid, err := types.ParseJID(recipient)
+		return jid.ToNonAD(), err // WhatsApp refuses a message addressed to one device
 	}
 	return types.JID{User: recipient, Server: types.DefaultUserServer}, nil
 }
@@ -486,48 +499,8 @@ func sendWhatsAppMedia(ctx context.Context, client *whatsmeow.Client, messageSto
 			return false, fmt.Sprintf("Error reading media file: %v", err)
 		}
 
-		// Determine media type and mime type based on file extension
-		fileExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(sendPath)), ".")
-		var mediaType whatsmeow.MediaType
-		var mimeType string
-
-		// Handle different media types
-		switch fileExt {
-		// Image types
-		case "jpg", "jpeg":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
-
-		// Audio types
-		case "ogg":
-			mediaType = whatsmeow.MediaAudio
-			mimeType = "audio/ogg; codecs=opus"
-
-		// Video types
-		case "mp4":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/mp4"
-		case "avi":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/avi"
-		case "mov":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/quicktime"
-
-		// Document types (for any other file type)
-		default:
-			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
-		}
+		kind := mediaKindForPath(sendPath)
+		mediaType, mimeType := kind.media, kind.mime
 
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(ctx, mediaData, mediaType)
@@ -1137,7 +1110,9 @@ func startRESTServer(queueCtx context.Context, client *whatsmeow.Client, message
 		json.NewEncoder(w).Encode(reachoutLock.state())
 	})
 
-	mux.HandleFunc("/api/send", sendHandler(queue, messageStore.StoreDir, func(w http.ResponseWriter) bool {
+	uploads := newUploadStore(messageStore.StoreDir)
+	registerUploadRoutes(mux, uploads)
+	mux.HandleFunc("/api/send", sendHandler(queue, messageStore.StoreDir, uploads, func(w http.ResponseWriter) bool {
 		return requireReady(client, w)
 	}, logBodies))
 
@@ -1181,7 +1156,7 @@ func startRESTServer(queueCtx context.Context, client *whatsmeow.Client, message
 			return
 		}
 
-		success, mediaType, filename, path, err := downloadMedia(r.Context(), client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, err := downloadMedia(r.Context(), client, messageStore, req.MessageID, bareJID(req.ChatJID))
 
 		w.Header().Set("Content-Type", "application/json")
 
@@ -1217,7 +1192,7 @@ func startRESTServer(queueCtx context.Context, client *whatsmeow.Client, message
 		if !requireReady(client, w) {
 			return
 		}
-		success, _, filename, path, err := downloadMedia(r.Context(), client, messageStore, r.PathValue("message_id"), r.PathValue("chat_jid"))
+		success, _, filename, path, err := downloadMedia(r.Context(), client, messageStore, r.PathValue("message_id"), bareJID(r.PathValue("chat_jid")))
 		if !success || err != nil {
 			status := http.StatusInternalServerError
 			if err != nil && (strings.Contains(err.Error(), "failed to find message") || strings.Contains(err.Error(), "not a media message")) {
@@ -1293,6 +1268,7 @@ func startRESTServer(queueCtx context.Context, client *whatsmeow.Client, message
 			http.Error(w, "chat_jid is required", http.StatusBadRequest)
 			return
 		}
+		req.ChatJID = bareJID(req.ChatJID)
 		// types.ParseJID barely validates, so malformed input is caught on User rather than err alone.
 		chat, err := types.ParseJID(req.ChatJID)
 		if err != nil || chat.User == "" {
